@@ -3,7 +3,7 @@
  *
  * 功能说明:
  * 1. 接收文本内容(单个或批量)
- * 2. 调用OpenAI Embeddings API生成向量
+ * 2. 调用OpenRouter Embeddings API生成向量（使用OpenAI模型）
  * 3. 返回1536维向量数组
  *
  * API路径: /functions/v1/generate-embeddings
@@ -11,13 +11,13 @@
  * 请求示例:
  * {
  *   "texts": ["文本1", "文本2"],
- *   "model": "text-embedding-3-small" // 可选,默认使用text-embedding-3-small
+ *   "model": "openai/text-embedding-3-small" // 可选,默认使用openai/text-embedding-3-small
  * }
  *
  * 响应示例:
  * {
  *   "embeddings": [[0.1, 0.2, ...], [0.3, 0.4, ...]],
- *   "model": "text-embedding-3-small",
+ *   "model": "openai/text-embedding-3-small",
  *   "usage": { "prompt_tokens": 10, "total_tokens": 10 }
  * }
  */
@@ -53,13 +53,13 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const openaiApiKey = Deno.env.get("OPENAI_API_KEY");
-    if (!openaiApiKey) {
-      throw new Error("OPENAI_API_KEY环境变量未配置");
+    const openrouterApiKey = Deno.env.get("OPENROUTER_API_KEY");
+    if (!openrouterApiKey) {
+      throw new Error("OPENROUTER_API_KEY环境变量未配置");
     }
 
     const requestData: EmbeddingRequest = await req.json();
-    const { texts, model = "text-embedding-3-small" } = requestData;
+    const { texts, model = "openai/text-embedding-3-small" } = requestData;
 
     if (!texts || !Array.isArray(texts) || texts.length === 0) {
       return new Response(
@@ -73,25 +73,28 @@ Deno.serve(async (req: Request) => {
 
     console.log(`[Embeddings] 开始生成嵌入: ${texts.length}个文本, 模型: ${model}`);
 
-    const openaiResponse = await fetch("https://api.openai.com/v1/embeddings", {
+    const openrouterResponse = await fetch("https://openrouter.ai/api/v1/embeddings", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${openaiApiKey}`,
+        "Authorization": `Bearer ${openrouterApiKey}`,
+        "HTTP-Referer": "https://career-ai.supabase.co", // 可选：用于OpenRouter统计
+        "X-Title": "Career AI Assistant", // 可选：用于OpenRouter统计
       },
       body: JSON.stringify({
         input: texts,
         model: model,
+        encoding_format: "float",
       }),
     });
 
-    if (!openaiResponse.ok) {
-      const errorData = await openaiResponse.text();
-      console.error("[Embeddings] OpenAI API错误:", errorData);
-      throw new Error(`OpenAI API错误: ${openaiResponse.status} - ${errorData}`);
+    if (!openrouterResponse.ok) {
+      const errorData = await openrouterResponse.text();
+      console.error("[Embeddings] OpenRouter API错误:", errorData);
+      throw new Error(`OpenRouter API错误: ${openrouterResponse.status} - ${errorData}`);
     }
 
-    const openaiData = await openaiResponse.json();
+    const openaiData = await openrouterResponse.json();
 
     const embeddings = openaiData.data.map((item: any) => item.embedding);
 

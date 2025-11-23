@@ -24,6 +24,7 @@ import type {
 } from './lib/supabase';
 import { searchKnowledge, detectEmotion, getEmpathyPrefix, queryCache } from './lib/rag';
 import { notificationService } from './lib/notification-service';
+import { deepseekClient } from './lib/deepseek-client';
 import FileUploader from './components/FileUploader';
 import DocumentList from './components/DocumentList';
 import PerformanceMonitor from './components/PerformanceMonitor';
@@ -271,57 +272,49 @@ function App() {
     setIsTyping(true);
     setShowEscalateOption(false);
 
-    setTimeout(async () => {
+    try {
+      // 1. 检测情感
       const isEmpathy = detectEmotion(userMsg.content);
+
+      // 2. RAG检索
       const matches = await searchKnowledge(userMsg.content, profile, docs);
 
       let aiContent = '';
       let sources: string[] = [];
 
       if (matches.length > 0) {
-        // 收集所有来源（去重）
+        // 3. 准备上下文给Deepseek
+        const context = matches.map(m => ({
+          content: m.content,
+          doc_title: m.title,
+          score: 0.8, // 使用固定分数，因为matches已经排序
+          tags: {
+            sequence: m.tag_sequence,
+            level: m.tag_level,
+            role: m.tag_role_type,
+          }
+        }));
+
+        // 4. 调用Deepseek生成AI回答
+        console.log('[AI对话] 开始调用Deepseek生成回答...');
+        const aiAnswer = await deepseekClient.generateAnswerWithRAG(
+          userMsg.content,
+          context,
+          profile,
+          [] // 暂不传入对话历史，后续可优化
+        );
+
+        aiContent = aiAnswer;
         sources = [...new Set(matches.map(m => m.title))];
 
-        // 构建回答内容
-        if (isEmpathy) {
-          const empathyPrefix = getEmpathyPrefix(isEmpathy);
-          aiContent = `${empathyPrefix}\n\n根据公司政策，相关解决路径如下：\n\n`;
-        }
-
-        // 格式化内容：清理 Markdown 和优化排版
-        const formatContent = (content: string): string => {
-          return content
-            .replace(/\*\*(.+?)\*\*/g, '$1')  // 移除加粗标记
-            .replace(/#{1,6}\s/g, '')  // 移除标题符号
-            .replace(/\n{3,}/g, '\n\n')  // 合并多余空行
-            .trim();
-        };
-
-        // 如果只有一个结果，直接显示
-        if (matches.length === 1) {
-          aiContent += formatContent(matches[0].content);
-        } else {
-          // 多个结果时，显示最相关的前2个分块
-          aiContent += '以下是与您的问题最相关的政策说明：\n\n';
-          matches.slice(0, 2).forEach((match, index) => {
-            const formattedContent = formatContent(match.content);
-            aiContent += `【相关片段 ${index + 1}】\n${formattedContent}\n\n`;
-            if (index < matches.length - 1) {
-              aiContent += '---\n\n';  // 分隔线
-            }
-          });
-        }
-
-        // 添加来源信息
+        // 5. 添加来源和免责声明
         const isRAGSearch = matches[0].is_chunked;
-        aiContent += `\n📚 信息来源：${sources.join('、')}`;
+        aiContent += `\n\n📚 信息来源：${sources.join('、')}`;
         aiContent += `\n🔍 检索方式：${isRAGSearch ? 'RAG智能向量检索' : '传统关键词检索'}（找到${matches.length}个相关片段）`;
+        aiContent += '\n\n💡 免责声明：以上回答基于现有制度库生成，仅供参考。具体执行请以公司正式发文为准。';
 
-        if (aiContent.includes('建议') || matches[0].doc_type === 'policy') {
-          aiContent +=
-            '\n\n💡 免责声明：以上回答基于现有制度库生成，仅供参考。具体执行请以公司正式发文为准。';
-        }
       } else {
+        // 未找到结果，提示上报
         setLastUnansweredQuery(userMsg.content);
         setShowEscalateOption(true);
         aiContent = isEmpathy
@@ -338,23 +331,26 @@ function App() {
       };
 
       setMessages((prev) => [...prev, aiMsg]);
-      setIsTyping(false);
 
-    await supabase.from('conversations').insert([
-      {
-        user_id: ANONYMOUS_USER_ID,
-        role: userMsg.role,
-        content: userMsg.content,
-        sources: [],
-      },
-      {
-        user_id: ANONYMOUS_USER_ID,
-        role: aiMsg.role,
-        content: aiMsg.content,
-        sources: aiMsg.sources || [],
-        },
+      // 保存对话到数据库
+      await supabase.from('conversations').insert([
+        { user_id: ANONYMOUS_USER_ID, role: userMsg.role, content: userMsg.content, sources: [] },
+        { user_id: ANONYMOUS_USER_ID, role: aiMsg.role, content: aiMsg.content, sources: aiMsg.sources || [] },
       ]);
-    }, 800);
+
+    } catch (error) {
+      console.error('[AI对话] 生成失败:', error);
+      const errorMsg: Message = {
+        id: (Date.now() + 1).toString(),
+        role: 'ai',
+        content: '抱歉，AI服务暂时不可用，请稍后再试或点击上报按钮联系专家。',
+        timestamp: Date.now(),
+      };
+      setMessages((prev) => [...prev, errorMsg]);
+      setShowEscalateOption(true);
+    } finally {
+      setIsTyping(false);
+    }
   };
 
   const handleEscalate = async () => {
@@ -614,8 +610,22 @@ function App() {
         {renderToast()}
         <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8 border border-slate-100">
           <div className="text-center mb-8">
-            <div className="bg-blue-100 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
-              <User className="w-8 h-8 text-blue-600" />
+            {/* AI COE 形象头像 */}
+            <div className="mb-4 flex justify-center">
+              <img 
+                src="/ai-coe-avatar.png" 
+                alt="AI COE 政策解答助手"
+                className="w-32 h-32 object-contain"
+                onError={(e) => {
+                  // 如果图片加载失败,显示默认图标
+                  e.currentTarget.style.display = 'none';
+                  const fallback = e.currentTarget.nextElementSibling as HTMLElement;
+                  if (fallback) fallback.style.display = 'flex';
+                }}
+              />
+              <div className="bg-blue-100 w-32 h-32 rounded-full items-center justify-center mx-auto hidden">
+                <User className="w-16 h-16 text-blue-600" />
+              </div>
             </div>
             <h1 className="text-2xl font-bold text-slate-800 text-center">职业发展十万个为什么</h1>
             <p className="text-lg font-bold text-slate-600 mt-1 text-center">AI政策解答超级助手</p>
@@ -738,7 +748,26 @@ function App() {
         {/* 对话区域 */}
         <main className="flex-1 overflow-y-auto p-4 space-y-6" ref={scrollRef}>
           {messages.map((msg) => (
-            <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+            <div key={msg.id} className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+              {/* AI消息左侧显示头像 */}
+              {msg.role === 'ai' && (
+                <div className="flex-shrink-0 w-10 h-10">
+                  <img 
+                    src="/ai-coe-avatar.png" 
+                    alt="AI COE"
+                    className="w-10 h-10 rounded-full object-cover border-2 border-blue-100"
+                    onError={(e) => {
+                      // 如果图片加载失败,显示默认图标
+                      e.currentTarget.style.display = 'none';
+                      const fallback = e.currentTarget.nextElementSibling as HTMLElement;
+                      if (fallback) fallback.style.display = 'flex';
+                    }}
+                  />
+                  <div className="w-10 h-10 bg-blue-100 rounded-full items-center justify-center hidden">
+                    <Briefcase className="w-5 h-5 text-blue-600" />
+                  </div>
+                </div>
+              )}
               <div
                 className={`max-w-[80%] rounded-2xl p-4 shadow-sm ${
                   msg.role === 'user'
