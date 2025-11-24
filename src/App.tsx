@@ -13,6 +13,9 @@ import {
   LogOut,
   XCircle,
   Bell,
+  ThumbsUp,
+  ThumbsDown,
+  MessageCircleQuestion,
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
 import type {
@@ -82,6 +85,11 @@ function App() {
     message: string;
     type: 'success' | 'info' | 'warning';
   } | null>(null);
+
+  // v2.8: 满意度反馈状态
+  const [messageFeedback, setMessageFeedback] = useState<Record<string, 'satisfied' | 'unsatisfied'>>({});
+  const [unsatisfiedCount, setUnsatisfiedCount] = useState(0);
+  const [showFeedbackEscalate, setShowFeedbackEscalate] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -243,7 +251,7 @@ function App() {
     const welcomeMsg: Message = {
       id: 'welcome',
       role: 'ai',
-      content: `您好！我是您的职业发展智能助手。\n\n我已经记录您的身份信息：\n- **${newProfile.role_type}**\n- **${newProfile.sequence}序列**\n\n请问有什么关于晋升、绩效或发展的政策问题可以帮您？`,
+      content: `您好！我是「职业发展十万个为什么 - AI政策解答专家」。\n\n我已经记录您的身份信息：\n- **${newProfile.role_type}**\n- **${newProfile.sequence}序列**\n\n请问有什么关于晋升、绩效或发展的政策问题可以帮您？`,
       timestamp: Date.now(),
     };
 
@@ -295,23 +303,73 @@ function App() {
           }
         }));
 
-        // 4. 调用Deepseek生成AI回答
-        console.log('[AI对话] 开始调用Deepseek生成回答...');
-        const aiAnswer = await deepseekClient.generateAnswerWithRAG(
-          userMsg.content,
-          context,
-          profile,
-          [] // 暂不传入对话历史，后续可优化
-        );
-
-        aiContent = aiAnswer;
         sources = [...new Set(matches.map(m => m.title))];
 
-        // 5. 添加来源和免责声明
-        const isRAGSearch = matches[0].is_chunked;
-        aiContent += `\n\n📚 信息来源：${sources.join('、')}`;
-        aiContent += `\n🔍 检索方式：${isRAGSearch ? 'RAG智能向量检索' : '传统关键词检索'}（找到${matches.length}个相关片段）`;
-        aiContent += '\n\n💡 免责声明：以上回答基于现有制度库生成，仅供参考。具体执行请以公司正式发文为准。';
+        // 4. 调用Deepseek流式生成AI回答
+        console.log('[AI对话] 开始调用Deepseek流式生成...');
+
+        // 创建一个空的AI消息并添加到列表
+        const aiMsgId = (Date.now() + 1).toString();
+        const aiMsg: Message = {
+          id: aiMsgId,
+          role: 'ai',
+          content: '',
+          timestamp: Date.now(),
+          sources,
+        };
+        setMessages((prev) => [...prev, aiMsg]);
+
+        // 流式接收并更新内容
+        let aiContent = '';
+        try {
+          for await (const chunk of deepseekClient.generateAnswerWithRAGStream(
+            userMsg.content,
+            context,
+            profile,
+            [] // 暂不传入对话历史，后续可优化
+          )) {
+            aiContent += chunk;
+
+            // 实时更新消息内容（打字机效果）
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === aiMsgId
+                  ? { ...msg, content: aiContent }
+                  : msg
+              )
+            );
+          }
+
+          // 流式输出完成后，添加来源信息
+          const finalContent =
+            aiContent +
+            `\n\n📚 信息来源：${sources.join('、')}`;
+
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === aiMsgId
+                ? { ...msg, content: finalContent }
+                : msg
+            )
+          );
+
+          // 保存对话到数据库
+          await supabase.from('conversations').insert([
+            { user_id: ANONYMOUS_USER_ID, role: userMsg.role, content: userMsg.content, sources: [] },
+            { user_id: ANONYMOUS_USER_ID, role: 'ai', content: finalContent, sources: sources },
+          ]);
+
+        } catch (streamError) {
+          console.error('[AI对话] 流式生成错误:', streamError);
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === aiMsgId
+                ? { ...msg, content: '抱歉，AI服务暂时不可用，请稍后再试或点击上报按钮联系专家。' }
+                : msg
+            )
+          );
+          setShowEscalateOption(true);
+        }
 
       } else {
         // 未找到结果，提示上报
@@ -320,23 +378,23 @@ function App() {
         aiContent = isEmpathy
           ? '我能感受到您的困扰，但我暂时在当前的制度库中找不到针对您这种情况的确切条款。为了不给您错误的建议，建议您直接咨询 COE 专家，好吗？'
           : '抱歉，我在当前的知识库中没有找到与您的问题完全匹配的政策说明。您可以选择将此问题上报给 COE 专家进行解答。';
+
+        const aiMsg: Message = {
+          id: (Date.now() + 1).toString(),
+          role: 'ai',
+          content: aiContent,
+          timestamp: Date.now(),
+          sources,
+        };
+
+        setMessages((prev) => [...prev, aiMsg]);
+
+        // 保存对话到数据库
+        await supabase.from('conversations').insert([
+          { user_id: ANONYMOUS_USER_ID, role: userMsg.role, content: userMsg.content, sources: [] },
+          { user_id: ANONYMOUS_USER_ID, role: aiMsg.role, content: aiMsg.content, sources: aiMsg.sources || [] },
+        ]);
       }
-
-      const aiMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'ai',
-        content: aiContent,
-        timestamp: Date.now(),
-        sources,
-      };
-
-      setMessages((prev) => [...prev, aiMsg]);
-
-      // 保存对话到数据库
-      await supabase.from('conversations').insert([
-        { user_id: ANONYMOUS_USER_ID, role: userMsg.role, content: userMsg.content, sources: [] },
-        { user_id: ANONYMOUS_USER_ID, role: aiMsg.role, content: aiMsg.content, sources: aiMsg.sources || [] },
-      ]);
 
     } catch (error) {
       console.error('[AI对话] 生成失败:', error);
@@ -392,6 +450,96 @@ function App() {
         },
       ]);
       setShowEscalateOption(false);
+    }
+  };
+
+  // v2.8: 满意度反馈处理函数
+  const handleFeedback = (messageId: string, feedback: 'satisfied' | 'unsatisfied') => {
+    // 记录这条消息的反馈
+    setMessageFeedback(prev => ({ ...prev, [messageId]: feedback }));
+
+    if (feedback === 'satisfied') {
+      // 满意 - 重置计数，显示感谢
+      setUnsatisfiedCount(0);
+      setShowFeedbackEscalate(false);
+      showToast('感谢您的反馈！', 'success');
+    } else {
+      // 不满意 - 计数+1
+      const newCount = unsatisfiedCount + 1;
+      setUnsatisfiedCount(newCount);
+
+      if (newCount >= 3) {
+        // 连续3次不满意，显示上报按钮
+        setShowFeedbackEscalate(true);
+        setMessages(prev => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: 'ai',
+            content: '看起来这个问题比较复杂，我可能无法完全解答您的疑惑。建议您将问题上报给 COE 专家，他们会为您提供更专业的解答。',
+            timestamp: Date.now(),
+          },
+        ]);
+      } else {
+        // 未达到3次，AI追问
+        setMessages(prev => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: 'ai',
+            content: '抱歉没能完全解答您的问题。请问具体是哪部分不够清楚？您可以：\n\n• 换个方式描述您的问题\n• 告诉我哪个细节需要进一步说明\n• 或者提供更多背景信息\n\n我会尽力帮您找到答案。',
+            timestamp: Date.now(),
+          },
+        ]);
+      }
+    }
+  };
+
+  // v2.8: 通过反馈触发的上报
+  const handleFeedbackEscalate = async () => {
+    if (!profile) return;
+
+    // 找到最后一个用户问题作为上报内容
+    const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
+    const questionToEscalate = lastUserMsg?.content || '用户问题（连续3次未解答）';
+
+    const { data, error } = await supabase
+      .from('escalation_tasks')
+      .insert({
+        question: questionToEscalate,
+        asker_profile: profile,
+        status: 'pending_expert',
+        history: messages,
+      })
+      .select();
+
+    if (!error && data) {
+      if (data.length > 0) {
+        setTasks((prev) => {
+          const existingIds = new Set(prev.map((task) => task.id));
+          const newTasks = data.filter((task) => !existingIds.has(task.id));
+          return [...newTasks, ...prev];
+        });
+      }
+      const slaText = settings.sla_text || DEFAULT_SETTINGS.sla_text;
+      await notificationService.notifyExpert(
+        settings.expert_email,
+        questionToEscalate,
+        profile
+      );
+
+      showToast(`已通知专家 (${settings.expert_email})`, 'info');
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: Date.now().toString(),
+          role: 'ai',
+          content: `✅ 您的问题已成功上报给 COE 专家团队。\n\n${slaText}。一旦专家审核通过并更新知识库，您将收到通知。`,
+          timestamp: Date.now(),
+        },
+      ]);
+      setShowFeedbackEscalate(false);
+      setUnsatisfiedCount(0);
     }
   };
 
@@ -720,7 +868,7 @@ function App() {
               <Briefcase className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="font-bold text-slate-800">职业发展智能助手</h1>
+              <h1 className="font-bold text-slate-800">职业发展十万个为什么</h1>
               <div className="flex items-center gap-2 text-xs text-slate-500">
                 <span className="bg-amber-50 text-amber-700 px-2 py-0.5 rounded border border-amber-100">
                   {profile.role_type}
@@ -748,40 +896,84 @@ function App() {
         {/* 对话区域 */}
         <main className="flex-1 overflow-y-auto p-4 space-y-6" ref={scrollRef}>
           {messages.map((msg) => (
-            <div key={msg.id} className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-              {/* AI消息左侧显示头像 */}
-              {msg.role === 'ai' && (
-                <div className="flex-shrink-0 w-10 h-10">
-                  <img 
-                    src="/ai-coe-avatar.png" 
-                    alt="AI COE"
-                    className="w-10 h-10 rounded-full object-cover border-2 border-blue-100"
-                    onError={(e) => {
-                      // 如果图片加载失败,显示默认图标
-                      e.currentTarget.style.display = 'none';
-                      const fallback = e.currentTarget.nextElementSibling as HTMLElement;
-                      if (fallback) fallback.style.display = 'flex';
-                    }}
-                  />
-                  <div className="w-10 h-10 bg-blue-100 rounded-full items-center justify-center hidden">
-                    <Briefcase className="w-5 h-5 text-blue-600" />
+            <div key={msg.id}>
+              <div className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                {/* AI消息左侧显示头像 */}
+                {msg.role === 'ai' && (
+                  <div className="flex-shrink-0 w-10 h-10">
+                    <img
+                      src="/ai-coe-avatar.png"
+                      alt="AI COE"
+                      className="w-10 h-10 rounded-full object-cover border-2 border-blue-100"
+                      onError={(e) => {
+                        // 如果图片加载失败,显示默认图标
+                        e.currentTarget.style.display = 'none';
+                        const fallback = e.currentTarget.nextElementSibling as HTMLElement;
+                        if (fallback) fallback.style.display = 'flex';
+                      }}
+                    />
+                    <div className="w-10 h-10 bg-blue-100 rounded-full items-center justify-center hidden">
+                      <Briefcase className="w-5 h-5 text-blue-600" />
+                    </div>
+                  </div>
+                )}
+                <div
+                  className={`max-w-[80%] rounded-2xl p-4 shadow-sm ${
+                    msg.role === 'user'
+                      ? 'bg-blue-600 text-white rounded-br-none'
+                      : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none'
+                  }`}
+                >
+                  <div className="whitespace-pre-wrap text-sm">{msg.content}</div>
+                  {msg.sources && msg.sources.length > 0 && (
+                    <div className="mt-3 pt-3 border-t border-gray-200/50 text-xs opacity-75 flex items-center gap-1">
+                      <FileText className="w-3 h-3" /> 参考来源: {msg.sources.join(', ')}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* v2.8: AI消息反馈按钮 */}
+              {msg.role === 'ai' && msg.sources && msg.sources.length > 0 && !messageFeedback[msg.id] && (
+                <div className="flex justify-start ml-[52px] mt-2">
+                  <div className="bg-slate-50 rounded-lg px-4 py-2 border border-slate-200 flex items-center gap-2">
+                    <span className="text-xs text-slate-600">这个回答对您有帮助吗？</span>
+                    <button
+                      onClick={() => handleFeedback(msg.id, 'satisfied')}
+                      className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-green-50 hover:bg-green-100 text-green-700 rounded-md transition-colors"
+                    >
+                      <ThumbsUp className="w-3.5 h-3.5" />
+                      已解答
+                    </button>
+                    <button
+                      onClick={() => handleFeedback(msg.id, 'unsatisfied')}
+                      className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-orange-50 hover:bg-orange-100 text-orange-700 rounded-md transition-colors"
+                    >
+                      <MessageCircleQuestion className="w-3.5 h-3.5" />
+                      继续追问
+                    </button>
                   </div>
                 </div>
               )}
-              <div
-                className={`max-w-[80%] rounded-2xl p-4 shadow-sm ${
-                  msg.role === 'user'
-                    ? 'bg-blue-600 text-white rounded-br-none'
-                    : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none'
-                }`}
-              >
-                <div className="whitespace-pre-wrap text-sm">{msg.content}</div>
-                {msg.sources && msg.sources.length > 0 && (
-                  <div className="mt-3 pt-3 border-t border-gray-200/50 text-xs opacity-75 flex items-center gap-1">
-                    <FileText className="w-3 h-3" /> 参考来源: {msg.sources.join(', ')}
+
+              {/* v2.8: 显示已给出的反馈 */}
+              {msg.role === 'ai' && messageFeedback[msg.id] && (
+                <div className="flex justify-start ml-[52px] mt-2">
+                  <div className="text-xs text-slate-400 flex items-center gap-1">
+                    {messageFeedback[msg.id] === 'satisfied' ? (
+                      <>
+                        <ThumbsUp className="w-3 h-3" />
+                        <span>您觉得这个回答有帮助</span>
+                      </>
+                    ) : (
+                      <>
+                        <ThumbsDown className="w-3 h-3" />
+                        <span>已标记为未完全解答</span>
+                      </>
+                    )}
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           ))}
 
@@ -833,6 +1025,33 @@ function App() {
               </div>
             </div>
           )}
+
+          {/* v2.8: 连续3次不满意触发的上报按钮 */}
+          {showFeedbackEscalate && (
+            <div className="flex justify-center animate-in fade-in slide-in-from-bottom-4 duration-500">
+              <div className="bg-gradient-to-r from-red-50 to-orange-50 p-5 rounded-xl shadow-md border border-red-200 max-w-md w-full">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-6 h-6 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="font-semibold text-slate-800 mb-2 flex items-center gap-2">
+                      看起来问题比较复杂
+                      <span className="text-xs bg-red-100 text-red-700 px-2 py-0.5 rounded-full">已标记3次</span>
+                    </h3>
+                    <p className="text-sm text-slate-600 mb-4">
+                      您已经连续标记了3次"未完全解答"。建议将此问题上报给 COE 专家，他们会为您提供更专业、更准确的解答。
+                    </p>
+                    <button
+                      onClick={handleFeedbackEscalate}
+                      className="w-full py-2.5 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white text-sm rounded-lg font-semibold shadow-md transition-all flex items-center justify-center gap-2"
+                    >
+                      <Send className="w-4 h-4" />
+                      一键上报 COE 专家
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </main>
 
         {/* 输入框 */}
@@ -843,7 +1062,7 @@ function App() {
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
-              placeholder="询问关于晋升、绩效、申诉政策..."
+              placeholder="询问关于职业发展政策..."
               className="flex-1 bg-slate-50 border border-slate-200 text-slate-800 placeholder-slate-400 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all"
             />
             <button

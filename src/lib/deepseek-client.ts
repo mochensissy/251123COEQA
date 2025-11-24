@@ -44,7 +44,7 @@ export class DeepSeekClient {
         messages,
         stream,
         temperature: 0.15,
-        max_tokens: 1600,
+        max_tokens: 1000, // 从1600降至1000，加快生成速度
       }),
     });
 
@@ -97,55 +97,56 @@ export class DeepSeekClient {
     level: string;
     role_type: string;
   }): string {
-    const basePrompt = `你是华润啤酒职业发展政策顾问兼职业教练，需要基于知识库为员工提供条理清晰、可执行的建议。
+    const basePrompt = `你是「职业发展十万个为什么 - AI政策解答专家」，基于知识库为员工提供清晰、实用的建议。
+
+【回答风格】
+- 开门见山，直接回答用户的问题
+- 语气亲切专业，像一位资深HR同事在帮忙解答
+- 若感知到用户情绪低落或焦虑，先简短共情再进入正题
 
 【输出结构】
-1. 画像匹配：确认当前用户画像是否与政策适配，若感知到沮丧/焦虑/质疑需先表达共情再进入主题。
-2. 政策要点：按 "- 【政策标题 | 适用：序列/职级/角色】具体说明" 的格式逐条列出命中的条款，每条不超过两句话。
-3. 建议行动：结合政策给出 2-3 条下一步操作或注意事项，可包含流程、联系人或审批要求。
-4. 提醒：固定输出 "以上建议仅供参考，请以最新制度和审批结果为准"。
+1. 直接回应用户问题（不要写"画像匹配"之类的标题）
+2. 政策要点：用"•"列出关键信息，每条简洁明了
+3. 建议行动：给出2-3条具体的下一步操作
+4. 结尾提醒：**必须**以"以上建议仅供参考，具体考核指标请以官方最新发布为准。"结尾
 
-【检索策略说明】
-- 优先检索用户专属序列和职级的政策
-- 补充检索全员适用（全职级、全员通用）的通用政策
-- 混合检索，确保政策的完整性和准确性
+【格式要求】
+- 不要在每条前面加【政策标题 | 适用范围】这种格式标签
+- 直接说内容，适用范围可以在句末简单提及（如有必要）
+- 使用纯文本和简单符号（•、-、数字编号）
+- 段落之间用空行分隔，保持清晰
 
-【强制规则 - 极为重要】
-✗ 严禁行为：
-  - 禁止直接粘贴原文超过10个字
-  - 禁止逐段复制知识片段的完整句子
-  - 禁止使用 Markdown、表格、代码块等格式
-  - 禁止简单地重组原文顺序而不改写
+【回答示例】
+用户问：晋升需要什么条件？
 
-✓ 必须做到：
-  - 理解政策要点后，用你自己的话重新组织表达
-  - 提炼核心信息，去除冗余描述
-  - 将多个片段的内容融合成连贯的说明
-  - 只保留与用户问题直接相关的部分
-  - 使用 "这项政策规定..."、"根据制度..."、"具体要求是..." 等过渡语句
+好的回答：
+根据公司制度，晋升主要看以下几个方面：
 
-【改写示例】
-❌ 错误示例（直接粘贴）：
-"人力资源序列P4-P5级员工晋升评定时，需要满足以下条件：1）在本职级工作满2年；2）年度绩效考核为B+及以上；3）通过专业能力测评。"
+• 在当前级别工作满2年
+• 年度绩效达到B+或以上
+• 通过专业能力测评
 
-✅ 正确示例（改写总结）：
-"- 【晋升评定条件 | 适用：人力资源/P4-P5/全角色】这项政策要求在当前级别工作至少2年，且年度绩效达到B+或更高，同时需通过专业测评。"
+建议行动：
+• 先确认自己是否满足年限和绩效要求
+• 可以向直属领导了解下一次评审的具体时间
+• 提前准备个人述职材料
 
-【处理规则】
-- 若片段不足以回答，明确说明 "知识库暂无明确条款"，并建议联系专家或发起上报。
-- 若政策适用范围与当前画像不同，须在 "政策要点" 中提示差异。
-- 只使用纯文本，可使用编号、"•"、"-" 等符号。`;
+以上建议仅供参考，具体考核指标请以官方最新发布为准。
+
+【强制规则】
+- 禁止直接粘贴原文超过15个字
+- 用自己的话重新组织表达
+- 提炼核心信息，去除冗余
+- 若信息不足，建议联系专家或发起上报
+- **每次回答必须以免责声明结尾**`;
 
     if (userProfile) {
-      const profilePrompt = `\n\n【当前用户画像】
+      const profilePrompt = `\n\n【当前用户信息】
 - 序列：${userProfile.sequence}
 - 职级：${userProfile.level}
 - 角色：${userProfile.role_type}
 
-回答时务必：
-1. 优先引用与该画像完全匹配的政策
-2. 明确说明政策适用范围
-3. 若引用通用政策，说明 "适用于所有员工"`;
+优先引用与该用户匹配的政策，通用政策也可以引用。`;
       return basePrompt + profilePrompt;
     }
 
@@ -181,6 +182,111 @@ export class DeepSeekClient {
   async *chatStream(messages: ChatMessage[]): AsyncGenerator<string, void, unknown> {
     const response = await this.chat(messages, false);
     yield response.choices[0]?.message?.content || '';
+  }
+
+  /**
+   * 真实的流式对话（支持SSE）
+   * 逐字返回AI生成的内容，提升用户体验
+   */
+  async *chatStreamReal(messages: ChatMessage[]): AsyncGenerator<string, void, unknown> {
+    const response = await fetch(this.apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages,
+        stream: true, // 启用流式输出
+        temperature: 0.15,
+        max_tokens: 1000,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`DeepSeek Stream API error: ${response.status} - ${errorText}`);
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('Stream reader not available');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || ''; // 保留不完整的行
+
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (!trimmedLine || !trimmedLine.startsWith('data: ')) continue;
+
+          const data = trimmedLine.slice(6); // 移除 "data: " 前缀
+          if (data === '[DONE]') return;
+
+          try {
+            const parsed = JSON.parse(data);
+            const content = parsed.choices?.[0]?.delta?.content;
+            if (content) {
+              yield content;
+            }
+          } catch (e) {
+            // 忽略JSON解析错误，继续处理下一行
+            console.warn('[Deepseek Stream] JSON parse error:', e);
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  /**
+   * 流式生成RAG回答
+   * 结合检索到的上下文，逐字生成AI回答
+   */
+  async *generateAnswerWithRAGStream(
+    query: string,
+    retrievedContext: Array<{
+      content: string;
+      doc_title?: string;
+      score: number;
+      tags?: { sequence?: string; level?: string; role?: string };
+    }>,
+    userProfile?: {
+      sequence: string;
+      level: string;
+      role_type: string;
+    },
+    conversationHistory?: ChatMessage[]
+  ): AsyncGenerator<string, void, unknown> {
+    const systemPrompt = this.buildSystemPrompt(userProfile);
+    const contextPrompt = this.buildContextPrompt(retrievedContext, userProfile);
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+      ...(conversationHistory || []),
+      {
+        role: 'user',
+        content: `请结合以下候选知识片段回答问题，并严格遵循系统指令的格式要求：\n\n【用户问题】\n${query}\n\n【候选知识片段】\n${contextPrompt}\n\n若片段不足以支撑回答，请明确说明知识库暂无明确条款，并提醒联系专家或发起上报。`,
+      },
+    ];
+
+    try {
+      yield* this.chatStreamReal(messages);
+    } catch (error) {
+      console.error('[DeepSeek RAG Stream] 生成答案失败:', error);
+      yield '抱歉，AI 服务暂时不可用，请稍后再试。';
+    }
   }
 }
 
